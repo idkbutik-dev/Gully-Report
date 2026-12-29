@@ -1,0 +1,168 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global safety net: default deny
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Primitive Helpers ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidCategory(cat) {
+      return cat in ['electricity', 'water', 'internet', 'public_services'];
+    }
+
+    function isValidSeverity(sev) {
+      return sev in ['low', 'medium', 'high', 'critical'];
+    }
+
+    function isValidStatus(st) {
+      return st in ['reported', 'in_progress', 'resolved', 'open'];
+    }
+
+    // Standalone validation blueprint for Report (called on BOTH create & update; never uses resource/existing)
+    function isValidReport(data) {
+      return data.keys().hasAll([
+          'reporterId', 'reporterLabel', 'category', 'issueType', 'description',
+          'areaLabel', 'lat', 'lng', 'severity', 'status', 'timeOfDayHour',
+          'durationMins', 'confirmedCount', 'visibility', 'isSeeded',
+          'occurredAt', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'reporterId', 'reporterLabel', 'category', 'issueType', 'description',
+          'areaLabel', 'lat', 'lng', 'severity', 'status', 'timeOfDayHour',
+          'durationMins', 'confirmedCount', 'visibility', 'isSeeded',
+          'occurredAt', 'createdAt', 'updatedAt'
+        ])
+        && data.reporterId is string && data.reporterId.size() >= 1 && data.reporterId.size() <= 128 && data.reporterId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.reporterLabel is string && data.reporterLabel.size() >= 1 && data.reporterLabel.size() <= 60
+        && data.category is string && isValidCategory(data.category)
+        && data.issueType is string && data.issueType.size() >= 2 && data.issueType.size() <= 80
+        && data.description is string && data.description.size() <= 500
+        && data.areaLabel is string && data.areaLabel.size() >= 2 && data.areaLabel.size() <= 120
+        && data.lat is number && data.lat >= -90 && data.lat <= 90
+        && data.lng is number && data.lng >= -180 && data.lng <= 180
+        && data.severity is string && isValidSeverity(data.severity)
+        && data.status is string && isValidStatus(data.status)
+        && data.timeOfDayHour is int && data.timeOfDayHour >= 0 && data.timeOfDayHour <= 23
+        && data.durationMins is int && data.durationMins >= 0 && data.durationMins <= 10080
+        && data.confirmedCount is int && data.confirmedCount >= 0 && data.confirmedCount <= 100000
+        && data.visibility == 'public'
+        && data.isSeeded is bool
+        && data.occurredAt is string && data.occurredAt.size() >= 10 && data.occurredAt.size() <= 40
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidConfirmation(data, reportId, userId) {
+      return data.keys().hasAll(['userId', 'reportId', 'confirmedAt'])
+        && data.keys().hasOnly(['userId', 'reportId', 'confirmedAt'])
+        && data.userId is string && data.userId == userId && data.userId == request.auth.uid
+        && data.reportId is string && data.reportId == reportId
+        && data.confirmedAt is timestamp && data.confirmedAt == request.time;
+    }
+
+    function isValidSeedMeta(data) {
+      return data.keys().hasAll(['seededBy', 'count', 'seededAt'])
+        && data.keys().hasOnly(['seededBy', 'count', 'seededAt'])
+        && data.seededBy is string && data.seededBy == request.auth.uid
+        && data.count is int && data.count >= 1 && data.count <= 120
+        && data.seededAt is timestamp && data.seededAt == request.time;
+    }
+
+    // --- Collection: /reports/{reportId} ---
+    // Master source of truth for public civic infrastructure failure reports (no PII stored).
+    match /reports/{reportId} {
+      allow get: if isValidId(reportId) && existing().visibility == 'public';
+      allow list: if existing().visibility == 'public';
+
+      allow create: if isVerifiedUser()
+        && isValidId(reportId)
+        && isValidReport(incoming())
+        && incoming().reporterId == request.auth.uid
+        && (
+          (incoming().isSeeded == false && incoming().status == 'reported' && incoming().confirmedCount == 0)
+          || (incoming().isSeeded == true && isValidStatus(incoming().status) && incoming().confirmedCount >= 0 && incoming().confirmedCount <= 25)
+        )
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser()
+        && isValidId(reportId)
+        && isValidReport(incoming())
+        && incoming().reporterId == existing().reporterId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action 1: Owner edits details or transitions lifecycle status (reported <-> in_progress <-> resolved)
+          (
+            existing().reporterId == request.auth.uid
+            && incoming().diff(existing()).affectedKeys().hasOnly(['description', 'issueType', 'severity', 'status', 'durationMins', 'updatedAt'])
+          )
+          ||
+          // Action 2: Any verified resident confirms experiencing the same outage (atomic batch with confirmation doc)
+          (
+            existing().status != 'resolved'
+            && incoming().diff(existing()).affectedKeys().hasOnly(['confirmedCount', 'updatedAt'])
+            && incoming().confirmedCount == existing().confirmedCount + 1
+            && !exists(/databases/$(database)/documents/reports/$(reportId)/confirmations/$(request.auth.uid))
+            && existsAfter(/databases/$(database)/documents/reports/$(reportId)/confirmations/$(request.auth.uid))
+          )
+        );
+
+      allow delete: if isVerifiedUser()
+        && isValidId(reportId)
+        && existing().reporterId == request.auth.uid;
+
+      // Subcollection: /reports/{reportId}/confirmations/{userId}
+      // Tracks unique resident confirmations to prevent duplicate "Me too" counts.
+      match /confirmations/{userId} {
+        allow get: if isValidId(reportId) && isValidId(userId) && isSignedIn() && userId == request.auth.uid;
+        allow list: if isSignedIn() && existing().userId == request.auth.uid;
+
+        allow create: if isVerifiedUser()
+          && isValidId(reportId)
+          && isValidId(userId)
+          && userId == request.auth.uid
+          && isValidConfirmation(incoming(), reportId, userId)
+          && exists(/databases/$(database)/documents/reports/$(reportId))
+          && getAfter(/databases/$(database)/documents/reports/$(reportId)).data.confirmedCount
+             == get(/databases/$(database)/documents/reports/$(reportId)).data.confirmedCount + 1;
+
+        allow update, delete: if false;
+      }
+    }
+
+    // --- Collection: /meta/{docId} ---
+    // Sentinels preventing duplicate sample dataset seeding.
+    match /meta/{docId} {
+      allow get: if docId == 'sample_seed' || docId == 'sample_seed_v2';
+      allow list: if false;
+
+      allow create: if isVerifiedUser()
+        && (docId == 'sample_seed' || docId == 'sample_seed_v2')
+        && isValidSeedMeta(incoming());
+
+      allow update, delete: if false;
+    }
+  }
+}

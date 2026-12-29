@@ -1,0 +1,6 @@
+{
+  "name": "GullyReport",
+  "description": "Report recurring electricity, water, internet, and public service failures. Automatically combine nearby similar reports to expose repeated problem zones and systemic failure patterns on a live map.",
+  "requestFramePermissions": ["geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
